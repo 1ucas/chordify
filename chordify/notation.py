@@ -16,7 +16,8 @@ NOTE_TO_INDEX = {
     "Fb": 4,
 }
 
-FLAT_MAJOR_TONICS = {1, 3, 5, 6, 8, 10, 11}
+# Db, Eb, F, Ab and Bb major. F# and B major read better with sharps.
+FLAT_MAJOR_TONICS = {1, 3, 5, 8, 10}
 CHORD_RE = re.compile(r"^([A-G](?:#|b)?)([^/]*)?(?:/([A-G](?:#|b)?))?$")
 
 
@@ -46,17 +47,6 @@ def prefer_flats_for_key(tonic: int, mode: str = "major") -> bool:
     """Return whether a key is normally easier to read with flat spellings."""
     major_tonic = (tonic + 3) % 12 if mode == "minor" else tonic
     return major_tonic in FLAT_MAJOR_TONICS
-
-
-def prefer_flats_for_note_name(note: str) -> bool:
-    """Return a reasonable accidental convention for a display key name."""
-    stripped = note.strip()
-    if "b" in stripped:
-        return True
-    if "#" in stripped:
-        return False
-    mode = "minor" if stripped.endswith("m") else "major"
-    return prefer_flats_for_key(parse_note(stripped.rstrip("m")), mode)
 
 
 def transpose_chord_name(

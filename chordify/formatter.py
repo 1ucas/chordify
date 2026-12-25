@@ -1,238 +1,249 @@
 """Format and align chords with lyrics."""
 
-from dataclasses import dataclass
+from __future__ import annotations
 
-from .detector import Chord
-from .transcriber import LyricLine, Word
+from collections.abc import Sequence
+from dataclasses import dataclass, field
+
+import numpy as np
+
+from .chords import Chord
+from .transcriber import LyricLine, attaches_to_previous
+
+# A chord this close to a word's onset is written over the start of that word:
+# singers and word timings both wander around the beat by about this much.
+SNAP_SECONDS = 0.35
+# A change this far ahead of a line can still lead into it.
+LEAD_IN_SECONDS = 2.0
+# A chord held into a new section is restated only if it lasts this much longer.
+HELD_CHORD_SECONDS = 1.0
+# Instrumental passages at least this long get their own chord-only block.
+INSTRUMENTAL_SECONDS = 6.0
+SECTION_PAUSE_SECONDS = 3.0
+BARS_PER_ROW = 4
 
 
 @dataclass
 class ChordPosition:
-    """A chord positioned at a specific character offset in a line."""
+    """A chord attached to a lyric line.
+
+    ``word_index`` -1 means "leading into the line" and the number of words
+    means "after the last word". ``char_offset`` is the position inside the word.
+    """
 
     chord_name: str
-    char_position: int
+    word_index: int
+    char_offset: int = 0
 
 
-def find_chord_at_time(chords: list[Chord], time: float) -> str | None:
-    """Find which chord is active at a given time."""
-    for chord in chords:
-        if chord.start_time <= time < chord.end_time:
-            return chord.name
-    return None
+@dataclass
+class _Row:
+    """One lyric line plus the chords written above it."""
+
+    line: LyricLine
+    positions: list[ChordPosition] = field(default_factory=list)
 
 
-def _word_offsets(line: LyricLine) -> list[int]:
-    """Return the character offset for each word in a lyric line."""
-    offsets: list[int] = []
-    offset = 0
-    for i, word in enumerate(line.words):
-        offsets.append(offset)
-        offset += len(word.text)
-        if i < len(line.words) - 1:
-            offset += 1
-    return offsets
+def locate_chord(line: LyricLine, time: float) -> tuple[int, int]:
+    """Return ``(word_index, char_offset)`` for a chord change at ``time``."""
+    words = line.words
+    if time < words[0].start_time - SNAP_SECONDS:
+        return -1, 0
+    nearest = min(range(len(words)), key=lambda i: abs(words[i].start_time - time))
+    if abs(words[nearest].start_time - time) <= SNAP_SECONDS:
+        return nearest, 0
+
+    current = max(i for i, word in enumerate(words) if word.start_time <= time)
+    word = words[current]
+    if time >= word.end_time:
+        return current + 1, 0
+    # The change falls inside a held word: place it proportionally.
+    progress = (time - word.start_time) / max(word.end_time - word.start_time, 0.001)
+    return current, min(round(progress * len(word.text)), len(word.text) - 1)
 
 
-def _time_to_char_position(line: LyricLine, time: float) -> int:
-    """Map a timestamp inside a lyric line to an approximate character offset."""
-    if not line.words:
-        return 0
-
-    offsets = _word_offsets(line)
-    if time <= line.words[0].start_time:
-        return 0
-
-    for i, word in enumerate(line.words):
-        start_offset = offsets[i]
-        end_offset = start_offset + len(word.text)
-
-        if word.start_time <= time <= word.end_time:
-            duration = max(word.end_time - word.start_time, 0.001)
-            ratio = (time - word.start_time) / duration
-            return start_offset + round(ratio * len(word.text))
-
-        if i < len(line.words) - 1 and time < line.words[i + 1].start_time:
-            return end_offset
-
-    return len(line.text)
+def _owning_line(lines: Sequence[LyricLine], time: float) -> int:
+    """Index of the line a chord change belongs to; -1 means before the first."""
+    index = -1
+    for i, line in enumerate(lines):
+        ahead = line.start_time - time
+        # Between two lines, a change belongs to the nearer one.
+        after_previous = time - lines[i - 1].end_time if i else float("inf")
+        if ahead <= SNAP_SECONDS or ahead <= min(LEAD_IN_SECONDS, after_previous):
+            index = i
+    return index
 
 
-def get_chord_positions_for_line(
-    line: LyricLine,
-    chords: list[Chord],
-) -> list[ChordPosition]:
-    """
-    Determine where chords should be positioned above a lyric line.
+def _layout_row(row: _Row) -> tuple[str, str]:
+    """Render a row, widening the lyrics where chord symbols need the room."""
+    by_word: dict[int, list[ChordPosition]] = {}
+    for position in row.positions:
+        by_word.setdefault(position.word_index, []).append(position)
 
-    Args:
-        line: A line of lyrics with word timing
-        chords: List of detected chords
+    chords = " ".join(position.chord_name for position in by_word.get(-1, []))
+    lyrics = " " * (len(chords) + 1) if chords else ""
+    for index, word in enumerate(row.line.words):
+        if index and not attaches_to_previous(word.text):
+            lyrics += " "
+        attached = by_word.get(index, [])
+        glued = index > 0 and not lyrics.endswith(" ")  # e.g. "-te": never split off
+        if attached and chords and not glued:
+            lyrics = lyrics.ljust(len(chords) + 1 - attached[0].char_offset)
+        start = len(lyrics)
+        for position in attached:
+            column = max(start + position.char_offset, len(chords) + 1 if chords else 0)
+            chords = chords.ljust(column) + position.chord_name
+        lyrics += word.text
 
-    Returns:
-        List of ChordPosition objects indicating where to place each chord
-    """
-    positions: list[ChordPosition] = []
-    current_chord: str | None = None
-
-    active_chord = find_chord_at_time(chords, line.start_time)
-    if active_chord:
-        positions.append(ChordPosition(chord_name=active_chord, char_position=0))
-        current_chord = active_chord
-
-    for chord in chords:
-        if not (line.start_time < chord.start_time < line.end_time):
-            continue
-        if chord.name != current_chord:
-            positions.append(
-                ChordPosition(
-                    chord_name=chord.name,
-                    char_position=_time_to_char_position(line, chord.start_time),
-                )
-            )
-            current_chord = chord.name
-
-    deduped: list[ChordPosition] = []
-    for position in sorted(positions, key=lambda item: item.char_position):
-        if deduped and position.char_position == deduped[-1].char_position:
-            deduped[-1] = position
-            continue
-        if deduped and position.chord_name == deduped[-1].chord_name:
-            continue
-        deduped.append(position)
-    return deduped
+    for position in by_word.get(len(row.line.words), []):
+        column = max(len(lyrics) + 2, len(chords) + 2)
+        chords = chords.ljust(column) + position.chord_name
+    return chords.rstrip(), lyrics.rstrip()
 
 
-def format_line_with_chords(
-    line: LyricLine,
-    chords: list[Chord],
-) -> tuple[str, str]:
-    """
-    Format a single line with chords positioned above.
+def _bars(chords: Sequence[Chord], downbeats: np.ndarray, start: float, end: float):
+    """Split ``[start, end]`` into bars, each a tuple of the chords sounding in it."""
+    slack = 0.15 * float(np.median(np.diff(downbeats)))
+    edges = [t for t in downbeats if start - slack <= t < end - slack]
+    if len(edges) < 2:
+        return []
+    bars = []
+    last_bar_end = min(2 * edges[-1] - edges[-2], end)
+    for left, right in zip(edges, [*edges[1:], last_bar_end]):
+        names = [
+            chord.name
+            for chord in chords
+            if min(chord.end_time, right) - max(chord.start_time, left) > slack
+        ]
+        if names:
+            bars.append(tuple(names))
+    return bars
 
-    Args:
-        line: A line of lyrics
-        chords: List of detected chords
 
-    Returns:
-        Tuple of (chord_line, lyric_line)
-    """
-    lyric_text = line.text
-    positions = get_chord_positions_for_line(line, chords)
+def _shortest_loop(items: Sequence) -> int:
+    """Length of the shortest prefix that repeats through all of ``items``."""
+    for size in range(1, len(items) // 2 + 1):
+        if all(items[i] == items[i % size] for i in range(len(items))):
+            return size
+    return len(items)
 
-    if not positions:
-        return "", lyric_text
 
-    # Build the chord line
-    chord_line = ""
-    last_end = 0
+def format_instrumental(
+    chords: Sequence[Chord], start: float, end: float, downbeats: np.ndarray | None = None
+) -> list[str]:
+    """Render a passage without lyrics, in bars when the bar lines are known."""
+    chords = [c for c in chords if min(c.end_time, end) - max(c.start_time, start) > 0.2]
+    if not chords:
+        return []
+    bars = []
+    if downbeats is not None and len(downbeats) > 2:
+        bars = _bars(chords, downbeats, start, end)
+    units = ["  ".join(bar) for bar in bars] or [chord.name for chord in chords]
 
-    for pos in positions:
-        # Add spaces to reach the chord position
-        spaces_needed = pos.char_position - last_end
-        if spaces_needed > 0:
-            chord_line += " " * spaces_needed
-        elif chord_line:
-            chord_line += " "
-
-        # Add the chord name
-        chord_line += pos.chord_name
-        last_end = max(pos.char_position + len(pos.chord_name), len(chord_line))
-
-    return chord_line, lyric_text
+    loop = _shortest_loop(units)
+    repeats, remainder = divmod(len(units), loop)
+    blocks = [(units[:loop], repeats)]
+    if remainder and repeats > 1:
+        blocks.append((units[-remainder:], 1))
+    rows = []
+    for block, count in blocks:
+        per_row = BARS_PER_ROW if bars else 2 * BARS_PER_ROW
+        for i in range(0, len(block), per_row):
+            chunk = block[i : i + per_row]
+            rows.append(f"| {' | '.join(chunk)} |" if bars else "    ".join(chunk))
+        if count > 1:
+            rows[-1] += f"  (x{count})"
+    return rows
 
 
 def format_aligned_output(
     lines: list[LyricLine],
     chords: list[Chord],
     title: str | None = None,
+    downbeats: np.ndarray | None = None,
 ) -> str:
     """
     Format complete output with chords aligned above lyrics.
 
+    Every chord change is written: over the word it lands on, after the last
+    word if it falls between two lines, or in a chord-only block when the
+    passage has no lyrics. A chord that is merely held is not repeated, except
+    to open a new section or a chord-only block.
+
     Args:
         lines: List of lyric lines with timing
         chords: List of detected chords
         title: Optional song title
+        downbeats: Optional bar start times, used to lay out instrumentals
 
     Returns:
         Formatted string with chords above lyrics
     """
-    output_parts: list[str] = []
-
-    # Add title if provided
+    output: list[str] = []
     if title:
-        output_parts.append(title)
-        output_parts.append("=" * len(title))
-        output_parts.append("")
+        output += [title, "=" * len(title), ""]
+    if not lines:
+        if chords:
+            span = chords[0].start_time, chords[-1].end_time
+            output += format_instrumental(chords, *span, downbeats)
+        return "\n".join(output)
 
-    # Track sections (intro before first lyrics)
-    if lines and chords:
-        # There's an intro section
-        intro_chords = [c for c in chords if c.start_time < lines[0].start_time]
-        first_chord_start = min(c.start_time for c in chords)
-        intro_duration = lines[0].start_time - first_chord_start
-        if intro_chords and intro_duration > 4.0:
-            output_parts.append("[Intro]")
-            chord_names = "    ".join(c.name for c in intro_chords[:8])  # Limit intro chords
-            output_parts.append(chord_names)
-            output_parts.append("")
+    rows = [_Row(line) for line in lines]
+    song_end = max([lines[-1].end_time, *(chord.end_time for chord in chords)])
+    gaps = [(-1, 0.0, lines[0].start_time)]
+    gaps += [(i, a.end_time, b.start_time) for i, (a, b) in enumerate(zip(lines, lines[1:]))]
+    gaps.append((len(lines) - 1, lines[-1].end_time, song_end))
+    instrumentals = {
+        index: (start + (SNAP_SECONDS if index >= 0 else 0.0), end - SNAP_SECONDS)
+        for index, start, end in gaps
+        if end - start >= INSTRUMENTAL_SECONDS
+    }
 
-    # Format each line
-    prev_end_time = 0.0
-    for line in lines:
-        # Add blank line for significant pauses (new section)
-        if line.start_time - prev_end_time > 3.0:
-            output_parts.append("")
+    for chord in chords:
+        owner = _owning_line(lines, chord.start_time)
+        if owner in instrumentals:
+            start, end = instrumentals[owner]
+            if start <= chord.start_time < end:
+                continue  # written in the chord-only block
+        if owner >= 0:
+            word_index, offset = locate_chord(lines[owner], chord.start_time)
+            rows[owner].positions.append(ChordPosition(chord.name, word_index, offset))
 
-        chord_line, lyric_line = format_line_with_chords(line, chords)
+    def sounding_at(time: float) -> str | None:
+        return next((c.name for c in chords if c.start_time <= time < c.end_time), None)
 
-        if chord_line.strip():
-            output_parts.append(chord_line)
-        output_parts.append(lyric_line)
+    def add_instrumental(index: int, label: str) -> None:
+        if index not in instrumentals:
+            return
+        block = format_instrumental(chords, *instrumentals[index], downbeats)
+        if block:
+            if output and output[-1]:
+                output.append("")
+            output.extend([f"[{label}]", *block, ""])
 
-        prev_end_time = line.end_time
-
-    return "\n".join(output_parts)
-
-
-def format_simple_output(
-    lines: list[LyricLine],
-    chords: list[Chord],
-    title: str | None = None,
-) -> str:
-    """
-    Format output with chords and lyrics in a simpler format.
-
-    This is an alternative format that's more compact.
-
-    Args:
-        lines: List of lyric lines with timing
-        chords: List of detected chords
-        title: Optional song title
-
-    Returns:
-        Formatted string
-    """
-    output_parts: list[str] = []
-
-    if title:
-        output_parts.append(title)
-        output_parts.append("=" * len(title))
-        output_parts.append("")
-
-    for line in lines:
-        # Get chords for this line
-        line_chords = [
-            c for c in chords
-            if c.start_time >= line.start_time and c.start_time < line.end_time
-        ]
-
-        if line_chords:
-            chord_str = "  ".join(c.name for c in line_chords)
-            output_parts.append(f"[{chord_str}]")
-
-        output_parts.append(line.text)
-        output_parts.append("")
-
-    return "\n".join(output_parts)
+    add_instrumental(-1, "Intro")
+    previous_end = lines[0].start_time
+    for i, row in enumerate(rows):
+        new_section = i == 0 or row.line.start_time - previous_end > SECTION_PAUSE_SECONDS
+        if new_section:
+            if output and output[-1]:
+                output.append("")
+            # Remind the reader which chord is being held into the section.
+            held = sounding_at(row.line.start_time)
+            if (
+                held
+                and held == sounding_at(row.line.start_time + HELD_CHORD_SECONDS)
+                and not any(p.word_index <= 0 for p in row.positions)
+            ):
+                row.positions.insert(0, ChordPosition(held, 0))
+        chord_line, lyric_line = _layout_row(row)
+        if chord_line:
+            output.append(chord_line)
+        output.append(lyric_line)
+        previous_end = row.line.end_time
+        if i < len(rows) - 1:
+            add_instrumental(i, "Instrumental")
+    add_instrumental(len(rows) - 1, "Outro")
+    while output and not output[-1]:
+        output.pop()
+    return "\n".join(output)

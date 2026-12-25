@@ -11,10 +11,10 @@ Mainstream chord-sheet sites cover hit songs well but tend to miss niche materia
 ## Features
 
 - **YouTube Audio Extraction** - Download audio from any YouTube video (with a local cache so each video is fetched only once)
-- **Automatic Chord Detection** - CQT/CENS chroma matched against major/minor triad templates, with adaptive bar aggregation, bass-aware Viterbi decoding, key + song-palette priors, and conservative slash/extension display
-- **Optional Vocal Isolation** - Opt-in stem separation before chroma analysis: Mel-Band RoFormer vocal removal by default, or Demucs (`htdemucs_ft`, keeps bass + other). Helps on vocal-heavy recordings where a sung note is otherwise misread as a chord; slower and gated behind the `separation` extra
-- **Lyrics Transcription** - Speech-to-text using OpenAI Whisper, NVIDIA Parakeet, or Qwen3-ASR (word-level timestamps; Qwen3-ASR is trained on singing and songs with backing music)
-- **Aligned Output** - Chord symbols positioned above corresponding lyrics, with sharp/flat respelling and optional `--display-key` / `--capo` transposition
+- **Neural Chord Detection** - A small pretrained network (BTC) reads the harmony and Beat This! finds the beats and bar lines, so chord changes land on the beat. Runs on CPU in seconds, straight from the full mix. Shows sevenths, sus chords and inversions when the audio clearly supports them
+- **Lyrics Transcription** - Cohere Transcribe 2, OpenAI Whisper, NVIDIA Parakeet or Qwen3-ASR, all with word-level timestamps
+- **Aligned Charts** - Chords sit over the word where they change, lines break at phrases, and passages without singing are laid out in bars. Optional `--display-key` / `--transpose` transposition and `--capo` annotation
+- **Optional Vocal Isolation** - Opt-in stem separation before chord detection (Mel-Band RoFormer or Demucs). Rarely needed with the default chord model
 - **Offline Processing** - All processing happens locally, no API keys required
 
 ## Architecture
@@ -22,25 +22,21 @@ Mainstream chord-sheet sites cover hit songs well but tend to miss niche materia
 ```
 ┌─────────────────┐    ┌──────────────────┐    ┌──────────────────────┐
 │  YouTube URL    │───▶│  Audio Extractor │───▶│  Chord Detector      │
-│  (user input)   │    │  yt-dlp + cache  │    │  librosa CQT chroma  │
-└─────────────────┘    └──────────────────┘    │  + template matching │
-                                               └──────────┬───────────┘
-                                                          │
-                                                          ▼
-                       ┌──────────────────┐    ┌──────────────────────┐
-                       │  Lyrics + Chords │◀───│  Lyrics Extractor    │
-                       │  (aligned output)│    │  Whisper / Parakeet  │
-                       │                  │    │  / Qwen3-ASR         │
-                       │                  │    │  (word-level timing) │
-                       └──────────────────┘    └──────────────────────┘
+│  (user input)   │    │  yt-dlp + cache  │    │  Beat This! beats +  │
+└─────────────────┘    └────────┬─────────┘    │  BTC chord network   │
+                                │              └──────────┬───────────┘
+                                ▼                         │
+                       ┌──────────────────┐               │
+                       │ Lyrics Extractor │               │
+                       │ Cohere / Whisper │               │
+                       │ / Parakeet /     │               │
+                       │ Qwen3-ASR        │               │
+                       └────────┬─────────┘               │
+                                ▼                         ▼
+                       ┌─────────────────────────────────────────┐
+                       │  Lyrics + chords, aligned word by word  │
+                       └─────────────────────────────────────────┘
 ```
-
-An optional stem-separation stage can sit between the extractor and the
-detector: with `--isolate-instrumental` a Mel-Band RoFormer model removes the
-vocals (default), or with `--separator demucs` the mix is split into
-drums/bass/other/vocals and only bass + other are recombined for chroma
-analysis, removing the vocal melody and drum transients that otherwise pollute
-it. See [Optional: vocal & drum isolation](#optional-vocal--drum-isolation).
 
 Audio downloads are cached at `<repo>/.cache/audio/{video_id}.wav` so the same
 video is downloaded only once. Pass `--no-cache` to bypass the cache.
@@ -49,91 +45,59 @@ Formatted results are printed to stdout or written to `--output-file`; pass
 
 ## Accuracy
 
-The detector is tuned against a ground-truth benchmark
-(`scripts/chord_eval.py`) that renders pop-style songs — piano comping,
-root/fifth bass lines, melody, and drums — from known chord progressions
-and scores the detected chords frame-by-frame against the truth. On the
-six-song suite (multiple keys, tempos from 74–132 BPM, two-beat changes,
-borrowed chords, and a detuned recording) the detector currently scores
-**0.98 mean frame accuracy**, and ~0.94 on held-out arpeggiated
-arrangements it was not tuned on.
+Measured on three commercial recordings (341 chords, 9 minutes) against
+human-made charts, before and after the current chord, lyrics and layout
+pipeline:
 
-Run it yourself:
+| | Before | Now |
+|---|---:|---:|
+| Time with the right chord | 78.6% | **95.1%** |
+| Right chord over the right word (F1) | 0.63 | **0.94** |
+| Lyrics word error rate | 7.8% | **4.9%** |
+
+"Now" uses the default setup with the `cohere` extra installed; with Whisper the
+last two rows are 0.92 and 7.8%. Three songs is a small sample, so read these as
+a direction rather than a guarantee. [Accuracy](docs/accuracy.md) has the
+per-song numbers, the method, and what was tried and rejected.
 
 ```bash
-python scripts/chord_eval.py           # full suite
-python scripts/chord_eval.py --song fast-d --dump   # detected-vs-truth timeline
+python scripts/real_song_eval.py   # chord accuracy on the reference songs
+python scripts/chord_eval.py       # synthesized songs, no audio needed
 ```
 
-Synthetic renders are cleaner than real recordings (no vocals, no dense
-production), so treat the number as an upper bound — but the same harness
-is the fastest way to reproduce and fix failures: add a progression that
-matches the song the detector got wrong, run with `--dump`, and iterate.
+If a song comes out wrong, add a progression like it to `scripts/chord_eval.py`,
+run it with `--dump` to see detected vs true chords, and iterate.
 
 ## Optional: vocal & drum isolation
 
-Chroma-based detection is confused by two things that aren't the harmony: the
-sung melody (vocal notes land on non-chord tones) and drum transients
-(broadband energy that smears the chroma). Passing `--isolate-instrumental`
-(or `detect_chords(..., isolate_instrumental=True)`) removes the vocals with a
-Mel-Band RoFormer model by default (see below); drums are then suppressed by
-the detector's HPSS stage. `--separator demucs` instead runs Demucs' fine-tuned
-Hybrid Transformer model (`htdemucs_ft`) to split the track into
-drums/bass/other/vocals and feeds only **bass + other** to the chroma stage.
-Bass is kept on purpose — the bass note is usually the chord root, and the
-detector already scores against a bass-focused chroma, so dropping it removes
-the strongest root cue (measured: `other`-only did *not* improve accuracy and
-merely relocated the error).
+`--isolate-instrumental` removes the vocals before chords are read, using
+[Mel-Band RoFormer](https://github.com/KimberleyJensen/Mel-Band-Roformer-Vocal-Model)
+by default or Demucs `htdemucs_ft` with `--separator demucs`. It needs the
+`separation` extra for Demucs, downloads the separator's weights once (913 MB or
+320 MB), and takes minutes per song.
 
-It is **opt-in** because it is not free:
+**It is no longer worth it for most songs.** The default chord model copes with
+vocals on its own: on the reference songs isolation left two unchanged and made
+the third slightly worse. It is kept for recordings where a very loud voice
+still confuses the result. Beats are always tracked on the full mix, because
+trackers rely on the drums.
 
-- Requires the `separation` extra and downloads the separator's weights once
-  (RoFormer ~913 MB; `htdemucs_ft` ~320 MB from the Demucs author's Hugging
-  Face repo).
-- Much slower — minutes per song versus seconds for the raw pipeline, and
-  RoFormer is slow on CPU (about 10 minutes for a 2-minute song in testing);
-  a CUDA or Apple Silicon GPU is used automatically.
-- Separation can introduce its own artifacts, so it is not always a win on
-  already-clean recordings.
+## Model weights
 
-Measured with Demucs on the three verified reference charts (chart-vocabulary
-consistency, transposition-aware; RoFormer has not been scored on them yet):
+The chord, beat and RoFormer models are published only as PyTorch pickles, a
+format that can run code when loaded, so Chordify never loads those files
+directly:
 
-| Song | Raw pipeline | `--isolate-instrumental` |
-|------|-------------:|-------------------------:|
-| Save Tonight | 100.0% | 100.0% |
-| Welcome to My Life | 100.0% | 98.5% |
-| Senhor Te Quero | 97.4% | ~99% |
+- Each checkpoint is pinned to one exact file and rejected unless its SHA-256
+  matches.
+- It is opened once with `torch.load(weights_only=True)` (PyTorch >= 2.6, as
+  older versions had a bypass, CVE-2025-32434), converted to `safetensors`, and
+  deleted. Later runs load only the safetensors file in `.cache/models/`.
+- The network code is vendored and inference-only, and the weights are loaded
+  strictly, so a mismatch is an error rather than a silent accuracy loss.
 
-The win is removing vocal bleed: Senhor Te Quero's raw pipeline scattered
-spurious `Am` chords where the voice held a non-chord tone, and isolation clears
-them. Already-clean songs are left unchanged, and separation can cost a little
-where it leaves an artifact on a low-information section such as a fade-out —
-hence a flag, not the default. (Exact scores drift a point or two run-to-run, as
-GPU-accelerated separation naturally does.)
-
-### Default separator: Mel-Band RoFormer
-
-The default separator is Kimberley Jensen's [Mel-Band RoFormer vocal model](https://github.com/KimberleyJensen/Mel-Band-Roformer-Vocal-Model)
-(MIT). On MVSep's Multisong benchmark it removes vocals markedly more cleanly
-than `htdemucs_ft` (vocals SDR 11.01 vs 8.33 dB; instrumental 17.32 vs 14.63
-dB). It only splits vocals from everything else, so drums stay in and are
-suppressed by the detector's existing HPSS stage instead. Pass
-`--separator demucs` to use the previous Demucs path.
-
-The weights are only published as a PyTorch pickle, a format that can run code
-when loaded, so Chordify never loads that file directly:
-
-- The architecture is vendored in `chordify/mel_band_roformer.py` (from
-  lucidrains/BS-RoFormer v0.3.10, MIT; inference-only, no extra dependencies)
-  and verified to produce bit-identical output to the original.
-- On first use the checkpoint (~913 MB) is downloaded from a pinned Hugging
-  Face revision, rejected unless its SHA-256 matches the pinned value, loaded
-  once with `torch.load(weights_only=True)` (PyTorch >= 2.6 required, as older
-  versions had a bypass, CVE-2025-32434), and converted to `safetensors`.
-- The pickle is then deleted; every later run loads only
-  `.cache/models/mel_band_roformer_vocals_kim.safetensors`, which holds tensor
-  data and nothing executable.
+If the chord or beat model cannot be downloaded, Chordify says so and falls back
+to librosa-based detection, which is less accurate but needs no weights.
 
 ## Installation
 
@@ -142,34 +106,34 @@ when loaded, so Chordify never loads that file directly:
 git clone https://github.com/yourusername/chordify.git
 cd chordify
 
-# Create a virtual environment (Python 3.10–3.12 per pyproject; 3.13 also works
-# in practice with librosa 0.11+, but is outside the pinned range)
-python3.10 -m venv venv
+# Create a virtual environment (Python 3.11 or 3.12 recommended)
+python3.12 -m venv venv
 source venv/bin/activate  # On Windows: venv\Scripts\activate
 
 # Install the package
 pip install -e .
 ```
 
-To enable NVIDIA Parakeet transcription, install the optional NeMo dependencies:
+For the most accurate and fastest lyrics, install Cohere Transcribe 2. It needs
+**Python 3.11 or 3.12** and is then used automatically:
 
 ```bash
-pip install -e '.[parakeet]'
+pip install -e '.[cohere]'
 ```
 
-To enable Qwen3-ASR transcription (`--transcriber qwen3`), install the
-optional Qwen dependencies:
+Without it, lyrics are transcribed with Whisper `large-v3`, which also covers
+languages Cohere does not (see [Usage](docs/usage.md#lyrics)).
+
+Other optional extras:
 
 ```bash
-pip install -e '.[qwen3]'
+pip install -e '.[parakeet]'     # --transcriber parakeet
+pip install -e '.[qwen3]'        # --transcriber qwen3
+pip install -e '.[separation]'   # --separator demucs
 ```
 
-To enable optional vocal isolation (`--isolate-instrumental`, with RoFormer or
-`--separator demucs`):
-
-```bash
-pip install -e '.[separation]'
-```
+`qwen3` needs an older `transformers` than `cohere`, so those two cannot share a
+virtual environment.
 
 ### System Dependencies
 
@@ -195,33 +159,31 @@ to a reduced mode with limited formats.
 | [Usage](docs/usage.md) | Common commands and option examples |
 | [CLI Reference](docs/cli-reference.md) | Full flag reference table |
 | [Output Formats](docs/output-formats.md) | Lyrics+chords and chords-only output |
-| [Transcription Benchmark](docs/transcription-benchmark.md) | Comparing Whisper vs Parakeet |
+| [Accuracy](docs/accuracy.md) | Measurements, method, and rejected ideas |
+| [Transcription Benchmark](docs/transcription-benchmark.md) | Comparing the lyrics backends |
 | [How It Works](docs/how-it-works.md) | Pipeline internals |
 | [Technology Stack](docs/technology-stack.md) | Libraries, models, and licenses |
 
 ## Notes
 
-- First run will download the selected transcription model.
-- `--isolate-instrumental` downloads the Mel-Band RoFormer vocal model
-  (~913 MB) once and converts it to safetensors under `.cache/models/`; it is
-  significantly slower and requires the optional `separation` extra.
-  `--separator demucs` instead downloads Demucs `htdemucs_ft` (~320 MB,
-  safetensors, from the Demucs author's Hugging Face repo).
-- Python 3.10 is the primary supported runtime (`pyproject.toml` pins
-  `>=3.10,<3.13`). 3.13 has worked in practice with `librosa 0.11.0`, but
-  isn't pinned — fall back to 3.10/3.11/3.12 if you hit numba/librosa
-  import errors.
-- Parakeet support requires the optional `parakeet` extra and a model that
-  returns word-level timestamps; the default is `nvidia/parakeet-tdt-0.6b-v3`.
-- Qwen3-ASR support requires the optional `qwen3` extra and downloads
-  `Qwen/Qwen3-ASR-1.7B` plus `Qwen/Qwen3-ForcedAligner-0.6B` (~5 GB together)
-  on first use. Word timings come from the aligner, which covers 11 languages
-  (including English and Portuguese); a GPU is strongly recommended.
-- Processing time depends on video length and your hardware.
-- GPU acceleration is supported via Whisper's CUDA path if you have CUDA
-  installed.
-- Extension and slash-chord labels are intentionally conservative; unsupported
-  or ambiguous audio falls back to the plain major/minor triad.
+- First-run downloads: chord and beat models (~45 MB, 20 MB once converted),
+  plus the lyrics model: Cohere Transcribe 2 (~4.3 GB) or Whisper `large-v3`
+  (~3 GB).
+- Cohere Transcribe 2 supports Arabic, Chinese, Dutch, English, French, German,
+  Greek, Italian, Japanese, Korean, Polish, Portuguese, Spanish and Vietnamese.
+  For any other language pass `-l` with its code and Whisper is used instead.
+- Use Python 3.11 or 3.12. Python 3.10 still installs and runs, but yt-dlp has
+  dropped it, so YouTube downloads there will stop working at some point, and
+  Cohere Transcribe is not available.
+- If downloads fail with `HTTP Error 403`, update yt-dlp:
+  `pip install -U 'yt-dlp[default]'`.
+- Parakeet needs a model that returns word-level timestamps; the default is
+  `nvidia/parakeet-tdt-0.6b-v3`.
+- Qwen3-ASR downloads `Qwen/Qwen3-ASR-1.7B` plus `Qwen/Qwen3-ForcedAligner-0.6B`
+  (~6.5 GB together) and a GPU is strongly recommended. On the reference songs it
+  was less accurate than both Cohere Transcribe 2 and Whisper.
+- CUDA and Apple Silicon GPUs are used automatically by Cohere Transcribe,
+  Qwen3-ASR and the vocal separators. Whisper uses CUDA, or the CPU on a Mac.
 - The `outputs/` directory is git-ignored; pass `--repo-copy` if you want
   generated charts persisted there.
 

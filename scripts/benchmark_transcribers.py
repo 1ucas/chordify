@@ -14,11 +14,15 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(REPO_ROOT))
 
 from chordify.transcriber import (  # noqa: E402
+    DEFAULT_COHERE_MODEL,
     DEFAULT_PARAKEET_MODEL,
     DEFAULT_QWEN3_MODEL,
     DEFAULT_WHISPER_MODEL,
     transcribe_audio,
 )
+
+
+BACKENDS = ("cohere", "whisper", "parakeet", "qwen3")
 
 
 def audio_duration(audio_path: Path) -> float:
@@ -33,7 +37,7 @@ def audio_duration(audio_path: Path) -> float:
 
 def normalized_words(text: str) -> list[str]:
     """Normalize ASR text for optional word error rate scoring."""
-    return re.findall(r"[a-z0-9']+", text.lower())
+    return re.findall(r"[^\W_]+(?:'[^\W_]+)*", text.lower())
 
 
 def word_error_rate(reference: str, hypothesis: str) -> float:
@@ -140,10 +144,11 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument(
         "--backend",
         action="append",
-        choices=("whisper", "parakeet", "qwen3"),
-        help="Backend to run. Pass multiple times; defaults to all three.",
+        choices=BACKENDS,
+        help="Backend to run. Pass multiple times; defaults to all of them.",
     )
     parser.add_argument("--language", help="Optional language hint")
+    parser.add_argument("--cohere-model", default=DEFAULT_COHERE_MODEL)
     parser.add_argument("--whisper-model", default=DEFAULT_WHISPER_MODEL)
     parser.add_argument("--parakeet-model", default=DEFAULT_PARAKEET_MODEL)
     parser.add_argument("--qwen3-model", default=DEFAULT_QWEN3_MODEL)
@@ -160,8 +165,9 @@ def main() -> int:
         print(f"Audio file does not exist: {args.audio_path}", file=sys.stderr)
         return 2
 
-    backends = args.backend or ["whisper", "parakeet", "qwen3"]
+    backends = args.backend or list(BACKENDS)
     model_by_backend = {
+        "cohere": args.cohere_model,
         "whisper": args.whisper_model,
         "parakeet": args.parakeet_model,
         "qwen3": args.qwen3_model,

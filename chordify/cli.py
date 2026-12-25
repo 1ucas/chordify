@@ -2,7 +2,6 @@
 
 import re
 import shutil
-import tempfile
 from pathlib import Path
 from typing import Annotated, Optional
 
@@ -11,15 +10,19 @@ from rich.console import Console
 from rich.progress import Progress, SpinnerColumn, TextColumn
 
 from . import __version__
-from .detector import Chord, detect_chords, format_chords_only
+from .chords import Chord, KeyContext, parse_key, semitones_between_keys
+from .detector import CHORD_MODELS, DEFAULT_CHORD_MODEL, analyze_chords, format_chords_only
 from .downloader import download_audio, extract_video_id, is_valid_youtube_url
 from .formatter import format_aligned_output
-from .notation import chord_root, parse_note, prefer_flats_for_note_name, transpose_chord_name
+from .notation import transpose_chord_name
 from .separation import DEFAULT_SEPARATOR, SEPARATORS
 from .transcriber import (
+    DEFAULT_COHERE_MODEL,
     DEFAULT_PARAKEET_MODEL,
     DEFAULT_QWEN3_MODEL,
+    DEFAULT_TRANSCRIBER,
     DEFAULT_WHISPER_MODEL,
+    SUPPORTED_TRANSCRIBERS,
     group_words_into_lines,
     transcribe_audio,
 )
@@ -73,46 +76,26 @@ def save_repo_output(
     """Save a formatted output copy in the requested output folder."""
     output_dir.mkdir(parents=True, exist_ok=True)
     output_path = output_dir / build_output_filename(title, url, chords_only)
-    output_path.write_text(output)
+    output_path.write_text(output, encoding="utf-8")
     return output_path
 
 
-def estimate_key_tonic_from_chords(chords: list[Chord]) -> int | None:
-    """Estimate a display-key tonic from decoded chord durations."""
-    if not chords:
-        return None
-
-    histogram = [0.0] * 12
-    for chord in chords:
-        root = chord_root(chord.name)
-        if root is not None:
-            histogram[root] += max(chord.duration, 0.0)
-
-    if not any(histogram):
-        return None
-
-    best_score = float("-inf")
-    best_tonic: int | None = None
-    for tonic in range(12):
-        major_score = (
-            histogram[tonic]
-            + histogram[(tonic + 5) % 12]
-            + histogram[(tonic + 7) % 12]
-            + (0.9 * histogram[(tonic + 9) % 12])
-        )
-        minor_score = (
-            histogram[tonic]
-            + histogram[(tonic + 5) % 12]
-            + (0.8 * histogram[(tonic + 7) % 12])
-            + histogram[(tonic + 8) % 12]
-            + (0.8 * histogram[(tonic + 10) % 12])
-        )
-        score = max(major_score, minor_score)
-        if score > best_score:
-            best_score = score
-            best_tonic = tonic
-
-    return best_tonic
+def display_transposition(
+    key: KeyContext | None, display_key: str | None, transpose: int
+) -> tuple[int, bool]:
+    """Return ``(semitones, prefer_flats)`` for the requested display options."""
+    semitones = transpose
+    if display_key and key is not None:
+        semitones += semitones_between_keys(key, parse_key(display_key))
+    if display_key and not transpose:
+        # Follow the accidental the user typed (Gb or F#), else the key's own.
+        accidental = display_key.strip()[1:2]
+        if accidental in ("#", "b"):
+            return semitones, accidental == "b"
+        return semitones, parse_key(display_key).prefer_flats
+    if key is None:
+        return semitones, False
+    return semitones, KeyContext((key.tonic + semitones) % 12, key.mode).prefer_flats
 
 
 def transform_chords_for_display(
@@ -129,6 +112,17 @@ def transform_chords_for_display(
         )
         for chord in chords
     ]
+
+
+def normalize_choice(value: str, choices: tuple[str, ...], label: str) -> str:
+    """Validate an option against its choices, exiting with a clear message."""
+    choice = value.strip().lower()
+    if choice not in choices:
+        console.print(
+            f"[red]Error:[/red] Unknown {label} `{choice}` (choose one of: {', '.join(choices)})"
+        )
+        raise typer.Exit(1)
+    return choice
 
 
 def version_callback(value: bool) -> None:
@@ -188,8 +182,8 @@ def main(
             "--isolate-instrumental",
             help=(
                 "Remove vocals before chord detection (see --separator). "
-                "Requires the 'separation' extra and is much slower, but helps "
-                "on vocal-heavy recordings"
+                "Requires the 'separation' extra and is much slower; rarely "
+                "needed with the default chord model"
             ),
         ),
     ] = False,
@@ -205,21 +199,35 @@ def main(
             ),
         ),
     ] = None,
+    chord_model: Annotated[
+        str,
+        typer.Option(
+            "--chord-model",
+            help=(
+                "Chord recognizer: btc (default; neural network) or template "
+                "(chroma matching, no model download)"
+            ),
+        ),
+    ] = DEFAULT_CHORD_MODEL,
     transcriber: Annotated[
         str,
         typer.Option(
             "--transcriber",
-            help="Lyrics transcription backend: whisper, parakeet, or qwen3",
+            help=(
+                "Lyrics transcription backend: auto (default; Cohere Transcribe "
+                "when installed, otherwise Whisper), cohere, whisper, parakeet, "
+                "or qwen3"
+            ),
         ),
-    ] = "whisper",
+    ] = DEFAULT_TRANSCRIBER,
     transcription_model: Annotated[
         Optional[str],
         typer.Option(
             "--transcription-model",
             help=(
                 "Override the backend model "
-                f"(defaults: {DEFAULT_WHISPER_MODEL}, {DEFAULT_PARAKEET_MODEL}, "
-                f"or {DEFAULT_QWEN3_MODEL})"
+                f"(defaults: {DEFAULT_COHERE_MODEL}, {DEFAULT_WHISPER_MODEL}, "
+                f"{DEFAULT_PARAKEET_MODEL}, or {DEFAULT_QWEN3_MODEL})"
             ),
         ),
     ] = None,
@@ -287,15 +295,18 @@ def main(
         console.print("[red]Error:[/red] Invalid YouTube URL")
         raise typer.Exit(1)
 
+    # Check every option before the slow work starts
+    transcriber = normalize_choice(transcriber, SUPPORTED_TRANSCRIBERS, "transcriber")
+    chord_model = normalize_choice(chord_model, CHORD_MODELS, "chord model")
     if separator is not None:
-        separator = separator.strip().lower()
-        if separator not in SEPARATORS:
-            console.print(
-                f"[red]Error:[/red] Unknown separator `{separator}` "
-                f"(choose one of: {', '.join(SEPARATORS)})"
-            )
-            raise typer.Exit(1)
+        separator = normalize_choice(separator, SEPARATORS, "separator")
         isolate_instrumental = True
+    if display_key:
+        try:
+            parse_key(display_key)
+        except ValueError as e:
+            console.print(f"[red]Error:[/red] {e}")
+            raise typer.Exit(1)
 
     temp_dir = None
 
@@ -336,34 +347,23 @@ def main(
 
             # Step 2: Detect chords
             progress.update(task, description="Detecting chords...")
-            chords = detect_chords(
+            analysis = analyze_chords(
                 audio_path=download_result.audio_path,
                 verbose=verbose,
                 isolate_instrumental=isolate_instrumental,
                 separator=separator or DEFAULT_SEPARATOR,
+                model=chord_model,
             )
+            chords = analysis.chords
             progress.update(task, completed=True)
 
-            display_transpose = transpose
-            prefer_flats = False
-            if display_key:
-                target_key = display_key.strip()
-                target_note = target_key[:-1] if target_key.endswith("m") else target_key
-                target_tonic = parse_note(target_note)
-                source_tonic = estimate_key_tonic_from_chords(chords)
-                if source_tonic is not None:
-                    key_delta = target_tonic - source_tonic
-                    if key_delta > 6:
-                        key_delta -= 12
-                    elif key_delta < -6:
-                        key_delta += 12
-                    display_transpose += key_delta
-                prefer_flats = prefer_flats_for_note_name(target_key)
-
-            if display_transpose or display_key:
+            if transpose or display_key:
+                semitones, prefer_flats = display_transposition(
+                    analysis.key, display_key, transpose
+                )
                 chords = transform_chords_for_display(
                     chords=chords,
-                    transpose=display_transpose,
+                    transpose=semitones,
                     prefer_flats=prefer_flats,
                 )
 
@@ -401,6 +401,7 @@ def main(
                     lines=lines,
                     chords=chords,
                     title=chart_title,
+                    downbeats=analysis.grid.downbeats,
                 )
 
         # Output results
@@ -416,11 +417,12 @@ def main(
 
         if output_file:
             output_file.parent.mkdir(parents=True, exist_ok=True)
-            output_file.write_text(output)
+            output_file.write_text(output, encoding="utf-8")
             console.print(f"[green]Saved to:[/green] {output_file}")
         else:
             console.print()
-            console.print(output)
+            # Print verbatim: wrapping or markup would shift chords off their words
+            console.print(output, markup=False, highlight=False, soft_wrap=True)
 
         if repo_output_file and (
             not output_file or output_file.resolve() != repo_output_file.resolve()

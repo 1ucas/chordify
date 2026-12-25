@@ -298,14 +298,18 @@ class MelBandRoformer(Module):
         masks = rearrange(masks, "b n t (f c) -> b n f t c", c=2)
 
         stft_repr = torch.view_as_complex(rearrange(stft_repr, "b f t c -> b 1 f t c"))
-        masks = torch.view_as_complex(masks.contiguous()).type(stft_repr.dtype)
+        masks = masks.float()  # half precision under CUDA autocast
 
-        # Bands overlap in frequency; average the masks where they do.
+        # Bands overlap in frequency; average the masks where they do. Summed as
+        # real/imaginary pairs, since Apple GPUs cannot scatter complex tensors.
+        frames = stft_repr.shape[-1]
         scatter_indices = repeat(
-            self.freq_indices, "f -> b n f t", b=batch, n=num_stems, t=stft_repr.shape[-1]
+            self.freq_indices, "f -> b n f t c", b=batch, n=num_stems, t=frames, c=2
         )
-        stems_repr = repeat(stft_repr, "b 1 ... -> b n ...", n=num_stems)
-        masks_summed = torch.zeros_like(stems_repr).scatter_add_(2, scatter_indices, masks)
+        masks_summed = torch.zeros(
+            (batch, num_stems, stft_repr.shape[2], frames, 2), dtype=masks.dtype, device=device
+        ).scatter_add_(2, scatter_indices, masks)
+        masks_summed = torch.view_as_complex(masks_summed)
         denom = repeat(self.num_bands_per_freq, "f -> (f r) 1", r=channels)
         stft_repr = stft_repr * (masks_summed / denom.clamp(min=1e-8))
 
