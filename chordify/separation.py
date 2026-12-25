@@ -35,13 +35,12 @@ only the safetensors file is ever loaded again.
 
 from __future__ import annotations
 
-import hashlib
-import os
-import urllib.request
 from functools import lru_cache
 from pathlib import Path
 
 import numpy as np
+
+from .weights import PinnedWeights, ensure_weights
 
 DETECTOR_SR = 22050
 SEPARATORS = ("demucs", "roformer")
@@ -57,18 +56,22 @@ _IMPORT_HINT = (
 )
 
 _ROFORMER_IMPORT_HINT = (
-    "The RoFormer separator needs torch, einops and safetensors. Install them with:\n"
-    "    pip install 'chordify[separation]'"
+    "The RoFormer separator needs torch, einops and safetensors. Reinstall with:\n"
+    "    pip install -e ."
 )
 
 # Kimberley Jensen's Mel-Band RoFormer vocal model (MIT), pinned to an exact
 # Hugging Face revision and file hash.
-ROFORMER_SOURCE_URL = (
-    "https://huggingface.co/KimberleyJSN/melbandroformer/resolve/"
-    "ac9b0614ab3cd7f77219e18ba494dfd93956c348/MelBandRoformer.ckpt"
+ROFORMER_WEIGHTS = PinnedWeights(
+    label="Mel-Band RoFormer vocal model",
+    url=(
+        "https://huggingface.co/KimberleyJSN/melbandroformer/resolve/"
+        "ac9b0614ab3cd7f77219e18ba494dfd93956c348/MelBandRoformer.ckpt"
+    ),
+    sha256="87201f4d31afb5bc79993230fc49446918425574db48c01c405e44f365c7559e",
+    filename="mel_band_roformer_vocals_kim.safetensors",
+    size_mb=913,
 )
-ROFORMER_SOURCE_SHA256 = "87201f4d31afb5bc79993230fc49446918425574db48c01c405e44f365c7559e"
-ROFORMER_WEIGHTS_FILE = "mel_band_roformer_vocals_kim.safetensors"
 ROFORMER_SR = 44100
 ROFORMER_CONFIG = dict(
     dim=384,
@@ -90,10 +93,6 @@ ROFORMER_CONFIG = dict(
 # 8 s chunks (the training length) with 2x overlap, as in the reference inference.
 ROFORMER_CHUNK_SIZE = 352800
 ROFORMER_NUM_OVERLAP = 2
-# Older torch.load(weights_only=True) could be bypassed (CVE-2025-32434).
-MIN_TORCH_FOR_PICKLE = (2, 6)
-
-_REPO_ROOT = Path(__file__).resolve().parent.parent
 
 
 @lru_cache(maxsize=1)
@@ -160,94 +159,6 @@ def separate_stems(audio_path: Path, verbose: bool = False) -> dict[str, np.ndar
     return stems
 
 
-def get_model_cache_dir() -> Path:
-    """Return the in-repo model cache directory, creating it if needed."""
-    cache_dir = _REPO_ROOT / ".cache" / "models"
-    cache_dir.mkdir(parents=True, exist_ok=True)
-    return cache_dir
-
-
-def _sha256(path: Path) -> str:
-    digest = hashlib.sha256()
-    with open(path, "rb") as f:
-        for block in iter(lambda: f.read(1 << 20), b""):
-            digest.update(block)
-    return digest.hexdigest()
-
-
-def _require_safe_pickle_loader() -> None:
-    import torch
-
-    version = tuple(int(p) for p in torch.__version__.split("+")[0].split(".")[:2])
-    if version < MIN_TORCH_FOR_PICKLE:
-        raise RuntimeError(
-            f"Converting the RoFormer checkpoint needs PyTorch >= "
-            f"{'.'.join(map(str, MIN_TORCH_FOR_PICKLE))} (found {torch.__version__}); "
-            "older weights_only loaders are bypassable (CVE-2025-32434)."
-        )
-
-
-def convert_checkpoint_to_safetensors(
-    ckpt_path: Path, out_path: Path, expected_sha256: str
-) -> None:
-    """Convert a pickled state dict to safetensors, refusing anything but tensors.
-
-    The file must match ``expected_sha256`` before it is unpickled, and it is
-    unpickled only with ``weights_only=True``, which rejects any pickle that
-    references code. The result is written atomically.
-    """
-    import torch
-    from safetensors.torch import save_file
-
-    actual = _sha256(ckpt_path)
-    if actual != expected_sha256:
-        raise ValueError(
-            f"Checksum mismatch for {ckpt_path.name}: expected {expected_sha256}, "
-            f"got {actual}. The file was not loaded; a corrupted or altered "
-            "download is discarded, so re-running retries it."
-        )
-    _require_safe_pickle_loader()
-    state = torch.load(ckpt_path, map_location="cpu", weights_only=True)
-    if not isinstance(state, dict) or not all(
-        isinstance(k, str) and torch.is_tensor(v) for k, v in state.items()
-    ):
-        raise ValueError(f"{ckpt_path.name} is not a plain tensor state dict")
-
-    tmp_path = out_path.with_suffix(out_path.suffix + ".part")
-    # The rotary tables are one tensor shared by every layer; safetensors
-    # stores each key separately, so give every entry its own copy.
-    save_file({k: v.detach().clone().contiguous() for k, v in state.items()}, str(tmp_path))
-    os.replace(tmp_path, out_path)
-
-
-def _download(url: str, dest: Path) -> None:
-    tmp_path = dest.with_suffix(dest.suffix + ".part")
-    with urllib.request.urlopen(url) as response, open(tmp_path, "wb") as f:
-        for block in iter(lambda: response.read(1 << 20), b""):
-            f.write(block)
-    os.replace(tmp_path, dest)
-
-
-def ensure_roformer_weights(verbose: bool = False) -> Path:
-    """Return the cached RoFormer safetensors, downloading and converting once."""
-    cache_dir = get_model_cache_dir()
-    weights_path = cache_dir / ROFORMER_WEIGHTS_FILE
-    if weights_path.exists():
-        return weights_path
-
-    ckpt_path = cache_dir / "MelBandRoformer.ckpt"
-    if verbose:
-        print("Downloading Mel-Band RoFormer vocal model (~913 MB, one time)...")
-    _download(ROFORMER_SOURCE_URL, ckpt_path)
-    try:
-        if verbose:
-            print("Verifying checksum and converting to safetensors...")
-        convert_checkpoint_to_safetensors(ckpt_path, weights_path, ROFORMER_SOURCE_SHA256)
-    finally:
-        ckpt_path.unlink(missing_ok=True)
-    return weights_path
-
-
 @lru_cache(maxsize=1)
 def _get_roformer_model():
     """Load the vendored Mel-Band RoFormer from safetensors (never a pickle)."""
@@ -259,7 +170,7 @@ def _get_roformer_model():
         raise ImportError(_ROFORMER_IMPORT_HINT) from exc
 
     model = MelBandRoformer(**ROFORMER_CONFIG)
-    model.load_state_dict(load_file(str(ensure_roformer_weights(verbose=True))), strict=True)
+    model.load_state_dict(load_file(str(ensure_weights(ROFORMER_WEIGHTS, verbose=True))), strict=True)
     model.eval()
     return model
 

@@ -26,15 +26,23 @@ classifiers = [
 ]
 dependencies = [
     "typer>=0.9.0",
-    "yt-dlp[default]>=2025.11.12",
+    # Last release that supports Python 3.10; older ones fail with HTTP 403
+    "yt-dlp[default]>=2026.10.21",
     "librosa>=0.10.0",
     "numpy>=1.23.0",
     "scipy>=1.9.0",
     "openai-whisper>=20250625",
+    # Older torch.load(weights_only=True) can be bypassed (CVE-2025-32434)
+    "torch>=2.6.0",
+    "einops>=0.7.0",
+    "safetensors>=0.4.0",
     "rich>=13.0.0",
 ]
 
 [project.optional-dependencies]
+cohere = [
+    "transformers[torch,audio]>=5.27.0; python_version >= '3.11'",
+]
 parakeet = [
     "nemo_toolkit[asr]>=2.4.0",
 ]
@@ -43,8 +51,6 @@ qwen3 = [
 ]
 separation = [
     "demucs>=4.1.0",
-    "einops>=0.7.0",
-    "safetensors>=0.4.0",
 ]
 
 [project.scripts]

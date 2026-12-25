@@ -7,10 +7,11 @@ from pathlib import Path
 try:
     import torch
     from safetensors.torch import load_file
-except ImportError:  # pragma: no cover - separation extra not installed
+except ImportError:  # pragma: no cover
     torch = None
 
-from chordify.separation import _demix, convert_checkpoint_to_safetensors
+from chordify.separation import _demix
+from chordify.weights import convert_checkpoint_to_safetensors
 
 
 def _sha256(path: Path) -> str:
@@ -42,7 +43,7 @@ def _tiny_roformer():
     ).eval()
 
 
-@unittest.skipIf(torch is None, "requires the separation extra (torch, safetensors)")
+@unittest.skipIf(torch is None, "requires torch and safetensors")
 class CheckpointConversionTests(unittest.TestCase):
     def setUp(self) -> None:
         self.tmp = Path(tempfile.mkdtemp())
@@ -61,6 +62,17 @@ class CheckpointConversionTests(unittest.TestCase):
         audio = torch.randn(1, 2, 4000)
         with torch.no_grad():
             self.assertTrue(torch.equal(model(audio), reloaded(audio)))
+
+    def test_only_the_extracted_tensors_are_kept(self) -> None:
+        ckpt = self.tmp / "model.ckpt"
+        out = self.tmp / "model.safetensors"
+        torch.save({"epoch": 3, "state_dict": {"model.w": torch.ones(2)}}, ckpt)
+
+        convert_checkpoint_to_safetensors(
+            ckpt, out, _sha256(ckpt), extract=lambda c: {"w": c["state_dict"]["model.w"]}
+        )
+
+        self.assertEqual(list(load_file(str(out))), ["w"])
 
     def test_checksum_mismatch_is_refused_before_unpickling(self) -> None:
         ckpt = self.tmp / "model.ckpt"
@@ -83,8 +95,22 @@ class CheckpointConversionTests(unittest.TestCase):
         self.assertFalse(out.exists())
 
 
-@unittest.skipIf(torch is None, "requires the separation extra (torch, safetensors)")
+@unittest.skipIf(torch is None, "requires torch and safetensors")
 class DemixTests(unittest.TestCase):
+    @unittest.skipUnless(
+        torch is not None and torch.backends.mps.is_available(), "requires an Apple GPU"
+    )
+    def test_model_runs_on_apple_gpus(self) -> None:
+        # Separation falls back to the CPU if the GPU raises, so an unsupported
+        # operation shows up only as a run that is silently much slower.
+        torch.manual_seed(0)
+        model = _tiny_roformer()
+        audio = torch.randn(1, 2, 4000)
+        with torch.no_grad():
+            expected = model(audio)
+            actual = model.to("mps")(audio.to("mps")).cpu()
+        self.assertTrue(torch.allclose(actual, expected, atol=1e-4))
+
     def test_overlap_add_reconstructs_identity_model(self) -> None:
         torch.manual_seed(0)
         for length in (30_000, 8_000, 3_000):

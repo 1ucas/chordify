@@ -1,18 +1,33 @@
 """Lyrics transcription backends for lyrics alignment."""
 
+import importlib.metadata
 import re
+import sys
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+DEFAULT_COHERE_MODEL = "CohereLabs/cohere-transcribe-2.0"
+# Pinned so an upstream change cannot silently alter transcripts or timings.
+COHERE_REVISION = "e7a14c47621a0b2f905fe22e42f601ac0e218201"
+COHERE_MIN_TRANSFORMERS = (5, 27)
+COHERE_LANGUAGES = frozenset(
+    ("ar", "de", "el", "en", "es", "fr", "it", "ja", "ko", "nl", "pl", "pt", "vi", "zh")
+)
 DEFAULT_WHISPER_MODEL = "large-v3"
 DEFAULT_PARAKEET_MODEL = "nvidia/parakeet-tdt-0.6b-v3"
 DEFAULT_QWEN3_MODEL = "Qwen/Qwen3-ASR-1.7B"
 QWEN3_ALIGNER_MODEL = "Qwen/Qwen3-ForcedAligner-0.6B"
-SUPPORTED_TRANSCRIBERS = {"whisper", "parakeet", "qwen3"}
+DEFAULT_TRANSCRIBER = "auto"
+SUPPORTED_TRANSCRIBERS = ("auto", "cohere", "whisper", "parakeet", "qwen3")
 NON_LYRIC_WORDS = {"music", "[music]", "(music)"}
-MAX_LYRIC_NO_SPEECH_PROB = 0.65
-LINE_END_PUNCTUATION = {",", ".", "?", "!", ";", ":"}
+# Text Whisper tends to invent over instrumental passages (it learned from
+# video captions, whose credits often sit on top of music).
+CAPTION_CREDITS = re.compile(
+    r"amara\.org|subtitles? by|captions? by|legendas? (?:pela|por)|subt[ií]tulos (?:por|realizados)"
+    r"|(?:thanks|thank you) for watching|obrigad[oa] por assistir|gracias por ver",
+    re.IGNORECASE,
+)
 # Qwen3-ASR takes/returns language names, not ISO codes. The forced aligner
 # (which produces the word timings) covers the first eleven; the ASR model
 # alone recognizes the rest.
@@ -75,11 +90,122 @@ def is_lyric_word(text: str) -> bool:
     return bool(normalized) and normalized not in NON_LYRIC_WORDS
 
 
+def attaches_to_previous(text: str) -> bool:
+    """Whether a token is glued to the word before it (``-te``, ``,``)."""
+    return bool(re.match(r"-\w|[,.;:?!]+$", text))
+
+
 def cleanup_lyric_text(text: str) -> str:
     """Clean ASR spacing artifacts that are common in lyric output."""
     text = re.sub(r"\s+-(?=\w)", "-", text)
     text = re.sub(r"\s+([,.;:?!])", r"\1", text)
     return text
+
+
+def _is_hallucination(segment: dict[str, Any]) -> bool:
+    """Spot text Whisper invented where nobody is singing.
+
+    Invented lines are either barely trusted by the model itself or looped
+    endlessly. Neither sign is enough alone at a mild level: a repeated chorus
+    also compresses well, and a mumbled line also scores low. ``no_speech_prob``
+    is deliberately not used, as it is routinely high for real singing.
+    """
+    if CAPTION_CREDITS.search(segment.get("text", "")):
+        return True
+    scores = [word["probability"] for word in segment.get("words", []) if "probability" in word]
+    confidence = sum(scores) / len(scores) if scores else 1.0
+    repetition = segment.get("compression_ratio", 1.0)
+    return confidence < 0.4 or repetition > 8.0 or (repetition > 2.4 and confidence < 0.6)
+
+
+def cohere_unavailable_reason(language: str | None = None) -> str | None:
+    """Return why Cohere Transcribe can't be used here, or None if it can."""
+    if language and language.strip().lower() not in COHERE_LANGUAGES:
+        return f"it does not support the language `{language}`"
+    if sys.version_info < (3, 11):
+        return "it needs Python 3.11 or newer"
+    try:
+        installed = importlib.metadata.version("transformers")
+    except importlib.metadata.PackageNotFoundError:
+        return "the `cohere` extra is not installed"
+    if tuple(int(part) for part in installed.split(".")[:2]) < COHERE_MIN_TRANSFORMERS:
+        wanted = ".".join(map(str, COHERE_MIN_TRANSFORMERS))
+        return f"it needs transformers >= {wanted} (found {installed})"
+    return None
+
+
+def _transcribe_with_cohere(
+    audio_path: Path,
+    language: str | None = None,
+    model_name: str = DEFAULT_COHERE_MODEL,
+    verbose: bool = False,
+) -> TranscriptionResult:
+    """Transcribe audio using Cohere Transcribe 2 and its own word timings."""
+    reason = cohere_unavailable_reason(language)
+    if reason:
+        raise RuntimeError(
+            f"Cohere Transcribe is unavailable: {reason}. "
+            "Install it on Python 3.11+ with `pip install -e '.[cohere]'`."
+        )
+
+    import librosa
+    import torch
+    from huggingface_hub import snapshot_download
+    from transformers import AutoModelForSpeechSeq2Seq, AutoProcessor
+
+    if torch.cuda.is_available():
+        device, dtype = "cuda", torch.float16
+    elif torch.backends.mps.is_available():
+        device, dtype = "mps", torch.float16
+    else:
+        device, dtype = "cpu", torch.float32
+    if verbose:
+        print(f"Loading Cohere Transcribe model: {model_name} on {device}")
+
+    # Load from the local snapshot, not by name: resolved by name while offline,
+    # transformers cannot find the alignment tokenizer's subfolder and silently
+    # substitutes the main one, which scrambles every word timing.
+    folder = model_name
+    if not Path(model_name).is_dir():
+        folder = snapshot_download(
+            model_name,
+            revision=COHERE_REVISION if model_name == DEFAULT_COHERE_MODEL else None,
+            allow_patterns=["*.json", "*.safetensors", "*.jinja"],
+            ignore_patterns=["tests/*"],
+        )
+    processor = AutoProcessor.from_pretrained(folder)
+    if len(processor.alignment_tokenizer) == len(processor.tokenizer):
+        raise RuntimeError(
+            f"The word-timing tokenizer of `{model_name}` did not load, so lyrics "
+            "could not be aligned with chords."
+        )
+    model = AutoModelForSpeechSeq2Seq.from_pretrained(folder, dtype=dtype).to(device).eval()
+
+    if verbose:
+        print(f"Transcribing: {audio_path.name}")
+    code = language.strip().lower() if language else None
+    audio, _ = librosa.load(str(audio_path), sr=16000)
+    inputs = processor.apply_transcription_request(audio, language=code).to(device, dtype=dtype)
+    chunk_index = inputs["audio_chunk_index"]
+    with torch.inference_mode():
+        outputs = model.generate(**inputs, return_alignment_logits=True)
+    timed = processor.align_word_timestamps(
+        processor.decode(outputs.sequences, skip_special_tokens=True),
+        outputs.alignment_logits,
+        inputs["attention_mask"],
+        language=code,
+        audio_chunk_index=chunk_index,
+    )[0]["chunks"]
+
+    words = [
+        Word(float(item["timestamp"][0]), float(item["timestamp"][1]), item["text"].strip())
+        for item in timed
+        if is_lyric_word(item["text"])
+    ]
+    text = processor.decode(
+        outputs.sequences, skip_special_tokens=True, audio_chunk_index=chunk_index
+    )[0]
+    return TranscriptionResult(words=words, full_text=text.strip(), language=code or "auto")
 
 
 def _transcribe_with_whisper(
@@ -112,32 +238,18 @@ def _transcribe_with_whisper(
         verbose=verbose,
     )
 
-    # Extract words with timestamps
-    words: list[Word] = []
-
-    seen_lyric_segment = False
-    for segment_id, segment in enumerate(result.get("segments", [])):
-        if (
-            not seen_lyric_segment
-            and segment.get("no_speech_prob", 0.0) > MAX_LYRIC_NO_SPEECH_PROB
-        ):
-            continue
-        segment_words = segment.get("words", [])
-        accepted_segment_word = False
-        for word_info in segment_words:
-            text = word_info["word"].strip()
-            if not is_lyric_word(text):
-                continue
-            accepted_segment_word = True
-            words.append(
-                Word(
-                    start_time=word_info["start"],
-                    end_time=word_info["end"],
-                    text=text,
-                    segment_id=segment_id,
-                )
-            )
-        seen_lyric_segment = seen_lyric_segment or accepted_segment_word
+    words = [
+        Word(
+            start_time=word_info["start"],
+            end_time=word_info["end"],
+            text=word_info["word"].strip(),
+            segment_id=segment_id,
+        )
+        for segment_id, segment in enumerate(result.get("segments", []))
+        if not _is_hallucination(segment)
+        for word_info in segment.get("words", [])
+        if is_lyric_word(word_info["word"])
+    ]
 
     detected_language = result.get("language", language or "en")
 
@@ -396,7 +508,7 @@ def transcribe_audio(
     language: str | None = None,
     model_name: str | None = None,
     verbose: bool = False,
-    backend: str = "whisper",
+    backend: str = DEFAULT_TRANSCRIBER,
 ) -> TranscriptionResult:
     """
     Transcribe audio with word-level timestamps.
@@ -404,18 +516,44 @@ def transcribe_audio(
     Args:
         audio_path: Path to the audio file
         language: Language code (e.g., "en", "pt"). If None, auto-detect.
-        model_name: Backend-specific model name. Defaults to Whisper large-v3,
-            Parakeet TDT 0.6B v3, or Qwen3-ASR 1.7B.
+        model_name: Backend-specific model name. Defaults to Cohere Transcribe 2,
+            Whisper large-v3, Parakeet TDT 0.6B v3, or Qwen3-ASR 1.7B.
         verbose: Whether to show progress information
-        backend: Transcription backend: "whisper", "parakeet", or "qwen3".
+        backend: "cohere", "whisper", "parakeet", "qwen3", or "auto", which uses
+            Cohere Transcribe when it is installed and supports the language, and
+            Whisper otherwise.
 
     Returns:
         TranscriptionResult with word-level timestamps
     """
     normalized_backend = backend.strip().lower()
     if normalized_backend not in SUPPORTED_TRANSCRIBERS:
-        supported = ", ".join(sorted(SUPPORTED_TRANSCRIBERS))
+        supported = ", ".join(SUPPORTED_TRANSCRIBERS)
         raise ValueError(f"Unsupported transcriber `{backend}`. Choose one of: {supported}")
+    if language:
+        # The backends take plain language codes: pt-BR -> pt
+        language = re.sub(r"^([A-Za-z]{2,3})[-_]\w+$", r"\1", language.strip())
+
+    if normalized_backend == "auto":
+        reason = cohere_unavailable_reason(language)
+        if model_name:
+            reason = "a Whisper model was requested"
+        if reason is None:
+            try:
+                return _transcribe_with_cohere(audio_path, language, verbose=verbose)
+            except (OSError, RuntimeError) as exc:  # e.g. offline, out of memory
+                print(f"Cohere Transcribe failed ({exc}); using Whisper instead.")
+        elif verbose:
+            print(f"Using Whisper instead of Cohere Transcribe: {reason}")
+        normalized_backend = "whisper"
+
+    if normalized_backend == "cohere":
+        return _transcribe_with_cohere(
+            audio_path=audio_path,
+            language=language,
+            model_name=model_name or DEFAULT_COHERE_MODEL,
+            verbose=verbose,
+        )
 
     if normalized_backend == "whisper":
         return _transcribe_with_whisper(
@@ -455,84 +593,119 @@ class LyricLine:
         return cleanup_lyric_text(" ".join(w.text for w in self.words))
 
 
-def group_words_into_lines(
-    words: list[Word],
-    pause_threshold: float = 0.45,
-    max_line_duration: float = 4.5,
-    max_line_chars: int = 58,
-    max_line_words: int = 12,
-) -> list[LyricLine]:
+# Line breaking: every possible break earns a reward and every line pays a cost
+# for its length; the best-scoring layout of the whole passage wins.
+TARGET_LINE_CHARS = 30
+MAX_LINE_CHARS = 58
+MAX_LINE_WORDS = 14
+LINE_COST = 2.2  # every extra line has to be earned
+SHORT_LINE_COST = 2.0  # added for one- and two-word lines
+CROWDED_LINE_COST = 4.0  # added, quadratically, towards MAX_LINE_CHARS
+MAX_HELD_BACK_SECONDS = 5.0  # see _completes_line
+SENTENCE_END = (".", "?", "!", ";", ":")
+# Above this share, capitals are grammar (German nouns), not phrase starts.
+MAX_CAPITALIZED_SHARE = 0.35
+
+
+def _starts_with_capital(word: Word) -> bool:
+    return word.text[:1].isupper() and word.text.split("'")[0] != "I"
+
+
+def _break_reward(previous: Word, current: Word, capitals_mark_phrases: bool) -> float:
+    """How natural it is to start a new line between two words."""
+    gap = max(current.start_time - previous.end_time, 0.0)
+    reward = 2.0 * min(gap, 1.0) + (2.0 if gap > 1.0 else 0.0)
+    ending = previous.text.rstrip("\"')\u201d")[-1:]
+    if ending in SENTENCE_END:
+        reward += 2.0
+    elif ending == ",":
+        reward += 1.0
+    if (
+        previous.segment_id is not None
+        and current.segment_id is not None
+        and previous.segment_id != current.segment_id
+    ):
+        reward += 1.5
+    # Speech models capitalize the start of a phrase even without punctuation.
+    if capitals_mark_phrases and _starts_with_capital(current):
+        reward += 2.0
+    return reward
+
+
+def _line_cost(chars: int, words: int) -> float:
+    """Penalty for a line's length; fragments and crowded lines read badly."""
+    if chars > MAX_LINE_CHARS or words > MAX_LINE_WORDS:
+        return 1000.0 + chars
+    crowding = max(0.0, (chars - TARGET_LINE_CHARS) / (MAX_LINE_CHARS - TARGET_LINE_CHARS))
+    fragment = SHORT_LINE_COST if words <= 2 else 0.0
+    return LINE_COST + fragment + CROWDED_LINE_COST * crowding**2
+
+
+def group_words_into_lines(words: list[Word], max_pause: float = 2.0) -> list[LyricLine]:
     """
-    Group words into lines based on pauses and timing.
+    Group words into lyric lines at the most natural phrase boundaries.
+
+    Looks at the whole passage instead of breaking when a limit is hit, so a long
+    phrase splits at its best pause, comma or segment boundary rather than before
+    whichever word happened to overflow.
 
     Args:
         words: List of transcribed words
-        pause_threshold: Minimum pause (seconds) to start a new line
-        max_line_duration: Maximum duration of a single line
-        max_line_chars: Maximum formatted lyric characters in one line
-        max_line_words: Maximum words in one line
+        max_pause: A silence at least this long (seconds) always starts a new line
 
     Returns:
         List of LyricLine objects
     """
-    if not words:
-        return []
-
+    capitalized = sum(_starts_with_capital(word) for word in words)
+    capitals_mark_phrases = capitalized <= MAX_CAPITALIZED_SHARE * len(words)
     lines: list[LyricLine] = []
-    current_line_words: list[Word] = [words[0]]
-
-    for i in range(1, len(words)):
-        prev_word = words[i - 1]
-        curr_word = words[i]
-
-        # Calculate gap between words
-        gap = curr_word.start_time - prev_word.end_time
-
-        # Calculate current line duration
-        line_start = current_line_words[0].start_time
-        line_duration = curr_word.end_time - line_start
-        projected_words = [*current_line_words, curr_word]
-        projected_chars = len(cleanup_lyric_text(" ".join(w.text for w in projected_words)))
-        segment_changed = (
-            prev_word.segment_id is not None
-            and curr_word.segment_id is not None
-            and prev_word.segment_id != curr_word.segment_id
-        )
-        punctuation_break = prev_word.text.rstrip()[-1:] in LINE_END_PUNCTUATION
-
-        # Start new line if:
-        # 1. There's a significant pause, or
-        # 2. The ASR backend already found a phrase boundary, or
-        # 3. The line would be too long
-        should_break = (
-            gap >= pause_threshold
-            or segment_changed
-            or (punctuation_break and gap >= 0.15)
-            or line_duration > max_line_duration
-            or projected_chars > max_line_chars
-            or len(projected_words) > max_line_words
-        )
-
-        if should_break and current_line_words:
-            lines.append(
-                LyricLine(
-                    words=current_line_words,
-                    start_time=current_line_words[0].start_time,
-                    end_time=current_line_words[-1].end_time,
-                )
-            )
-            current_line_words = [curr_word]
-        else:
-            current_line_words.append(curr_word)
-
-    # Don't forget the last line
-    if current_line_words:
-        lines.append(
-            LyricLine(
-                words=current_line_words,
-                start_time=current_line_words[0].start_time,
-                end_time=current_line_words[-1].end_time,
-            )
-        )
-
+    start = 0
+    for i in range(1, len(words) + 1):
+        if i < len(words) and words[i].start_time - words[i - 1].end_time < max_pause:
+            continue
+        for chunk in _break_passage(words[start:i], capitals_mark_phrases):
+            if lines and _completes_line(lines[-1], chunk):
+                chunk = [*lines.pop().words, *chunk]
+            lines.append(LyricLine(chunk, chunk[0].start_time, chunk[-1].end_time))
+        start = i
     return lines
+
+
+def _completes_line(line: LyricLine, words: list[Word]) -> bool:
+    """Whether a stray word or two is the held-back end of the previous line.
+
+    Singers often stretch a phrase and drop its last word seconds later.
+    """
+    return (
+        len(words) <= 2
+        and not _starts_with_capital(words[0])
+        and line.text[-1:].isalnum()
+        and words[0].start_time - line.end_time <= MAX_HELD_BACK_SECONDS
+        and len(line.text) + 1 + sum(len(word.text) + 1 for word in words) <= MAX_LINE_CHARS
+    )
+
+
+def _break_passage(words: list[Word], capitals_mark_phrases: bool) -> list[list[Word]]:
+    """Split one unbroken passage into lines with minimal total badness."""
+    count = len(words)
+    best = [0.0] + [float("inf")] * count
+    previous = [0] * (count + 1)
+    for end in range(1, count + 1):
+        chars = 0
+        for start in range(end - 1, -1, -1):
+            chars += len(words[start].text) + 1
+            cost = best[start] + _line_cost(chars - 1, end - start)
+            if start > 0:
+                if attaches_to_previous(words[start].text):
+                    cost += 100.0
+                cost -= _break_reward(words[start - 1], words[start], capitals_mark_phrases)
+            if cost < best[end]:
+                best[end], previous[end] = cost, start
+            if chars > 2 * MAX_LINE_CHARS:
+                break
+    lines = []
+    end = count
+    while end > 0:
+        lines.append(words[previous[end] : end])
+        end = previous[end]
+    return lines[::-1]
